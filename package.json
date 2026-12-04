@@ -1,0 +1,1 @@
+{"type":"module","scripts":{"build":"node build.mjs","start":"node local.mjs","test":"node build.mjs && node verify.mjs"},"name":"last-pair","engines":{"node":">=24"}}
