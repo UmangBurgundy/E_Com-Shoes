@@ -9,7 +9,23 @@ const db={prepare(query){
  function args(values){return {first:()=>stmt.get(...values),all:()=>({results:stmt.all(...values)}),run:()=>({meta:stmt.run(...values)}),bind:(...v)=>args(v)}}
  return args([]);
 },batch(stmts){sql.exec('BEGIN');try{const out=stmts.map(s=>s.all());sql.exec('COMMIT');return out}catch(e){sql.exec('ROLLBACK');throw e}}};
-async function call(path,data,owner=false){const request=new Request('https://shop.test/api/'+path,{method:data?'POST':'GET',headers:{origin:'https://shop.test','content-type':'application/json',...(owner?{'oai-authenticated-user-id':'owner'}:{})},body:data?JSON.stringify(data):undefined});return app.fetch(request,{DB:db})}
+const accessTeamDomain='https://shop.cloudflareaccess.com',accessAud='test-aud',ownerEmail='owner@shop.test';
+const {publicKey,privateKey}=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
+const publicJwk={...(await crypto.subtle.exportKey('jwk',publicKey)),kid:'test-key',alg:'RS256',use:'sig'};
+const b64=v=>Buffer.from(v).toString('base64url');
+async function signJwt(claims={}){
+ const now=Math.floor(Date.now()/1000);
+ const header=b64(JSON.stringify({alg:'RS256',typ:'JWT',kid:'test-key'}));
+ const payload=b64(JSON.stringify({iss:accessTeamDomain,aud:[accessAud],email:ownerEmail,iat:now,exp:now+300,...claims}));
+ const sig=await crypto.subtle.sign('RSASSA-PKCS1-v1_5',privateKey,new TextEncoder().encode(header+'.'+payload));
+ return header+'.'+payload+'.'+b64(sig);
+}
+const workerEnv={DB:db,ACCESS_TEAM_DOMAIN:accessTeamDomain,ACCESS_AUD:accessAud,OWNER_EMAIL:ownerEmail,ACCESS_JWKS:{keys:[publicJwk]}};
+async function call(path,data,owner=false,extraHeaders={}){
+ const headers={origin:'https://shop.test','content-type':'application/json',...(owner?{'cf-access-jwt-assertion':typeof owner==='string'?owner:await signJwt()}:{}),...extraHeaders};
+ const request=new Request('https://shop.test/api/'+path,{method:data?'POST':'GET',headers,body:data?JSON.stringify(data):undefined});
+ return app.fetch(request,workerEnv);
+}
 assert.equal((await (await call('catalog')).json()).length,12);
 const order={key:crypto.randomUUID(),name:'Sample',address:'Demo road',items:[{product:'lp1',size:11,qty:1}],total:1};
 const competing={...order,key:crypto.randomUUID()};
@@ -19,8 +35,19 @@ const winner=results[0].status===201?order:competing;
 assert.equal((await call('checkout',winner)).status,200);
 const receipt=await (await call('track?id='+winner.key)).json();assert.equal(receipt.items[0].price,5490);
 assert.equal((await call('owner/orders')).status,403);
+assert.equal((await call('owner/orders',undefined,false,{'oai-authenticated-user-id':'owner'})).status,403);
+assert.equal((await call('owner/orders',undefined,await signJwt({email:'attacker@evil.test'}))).status,403);
+assert.equal((await call('owner/orders',undefined,await signJwt({aud:['wrong-aud']}))).status,403);
+assert.equal((await call('owner/orders',undefined,await signJwt({exp:Math.floor(Date.now()/1000)-10}))).status,403);
+const validJwt=await signJwt();
+assert.equal((await call('owner/orders',undefined,validJwt.slice(0,-4)+'AAAA')).status,403);
+assert.equal((await call('checkout',order,false,{origin:'https://evil.test'})).status,403);
+const pageRes=await app.fetch(new Request('https://shop.test/'),workerEnv);
+for(const h of ['x-frame-options','content-security-policy','strict-transport-security','permissions-policy','referrer-policy','x-content-type-options']){
+ assert.ok(pageRes.headers.get(h),'Missing header on page: '+h);
+}
 assert.equal((await call('owner/status',{id:winner.key,status:'Cancelled'},true)).status,200);
 assert.equal((await call('owner/status',{id:winner.key,status:'Cancelled'},true)).status,409);
 assert.equal(sql.prepare("SELECT qty FROM stock WHERE product='lp1' AND size=11").get().qty,1);
 assert.equal(sql.prepare('SELECT COUNT(*) n FROM orders').get().n,1);
-console.log('Passed catalogue, concurrent last-pair checkout, retry, pricing, tracking, owner access and cancellation checks.');
+console.log('Passed catalogue, concurrent last-pair checkout, retry, pricing, tracking, Access JWT owner auth, security headers, origin and cancellation checks.');

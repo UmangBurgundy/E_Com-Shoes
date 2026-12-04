@@ -46,6 +46,25 @@ const DB = {
 const port = Number(process.env.PORT || 3000);
 const host = '127.0.0.1:' + port;
 const origin = 'http://' + host;
+
+const accessTeamDomain = 'https://local.cloudflareaccess.com';
+const accessAud = 'local-owner-aud';
+const ownerEmail = 'local-owner@localhost';
+const { publicKey, privateKey } = await crypto.subtle.generateKey(
+  { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+  true,
+  ['sign', 'verify']
+);
+const publicJwk = { ...(await crypto.subtle.exportKey('jwk', publicKey)), kid: 'local-key', alg: 'RS256', use: 'sig' };
+const toB64Url = bytes => Buffer.from(bytes).toString('base64url');
+async function signLocalAccessJwt() {
+  const now = Math.floor(Date.now() / 1000);
+  const header = toB64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'local-key' }));
+  const payload = toB64Url(JSON.stringify({ iss: accessTeamDomain, aud: [accessAud], email: ownerEmail, iat: now, exp: now + 300 }));
+  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, new TextEncoder().encode(header + '.' + payload));
+  return header + '.' + payload + '.' + toB64Url(sig);
+}
+
 const server = createServer(async (incoming, outgoing) => {
   try {
     if (incoming.headers.host !== host || !incoming.url.startsWith('/') || incoming.url.startsWith('//')) {
@@ -58,13 +77,21 @@ const server = createServer(async (incoming, outgoing) => {
       return;
     }
     const headers = new Headers(incoming.headers);
-    headers.set('oai-authenticated-user-id', 'local-owner');
+    if (url.pathname.startsWith('/api/owner')) {
+      headers.set('cf-access-jwt-assertion', await signLocalAccessJwt());
+    }
     const hasBody = !['GET', 'HEAD'].includes(incoming.method);
     const request = new Request(url, {
       method: incoming.method, headers,
       body: hasBody ? Readable.toWeb(incoming) : undefined, duplex: 'half'
     });
-    const result = await shop.fetch(request, {DB});
+    const result = await shop.fetch(request, {
+      DB,
+      ACCESS_TEAM_DOMAIN: accessTeamDomain,
+      ACCESS_AUD: accessAud,
+      OWNER_EMAIL: ownerEmail,
+      ACCESS_JWKS: { keys: [publicJwk] }
+    });
     outgoing.writeHead(result.status, Object.fromEntries(result.headers));
     outgoing.end(Buffer.from(await result.arrayBuffer()));
   } catch (error) {

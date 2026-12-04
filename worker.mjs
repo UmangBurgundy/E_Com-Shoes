@@ -1,5 +1,52 @@
-function response(value,status=200){return Response.json(value,{status,headers:{'Cache-Control':'no-store','Referrer-Policy':'no-referrer'}})}
+const securityHeaders={
+ 'X-Frame-Options':'DENY',
+ 'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+ 'Strict-Transport-Security':'max-age=31536000; includeSubDomains',
+ 'Permissions-Policy':'geolocation=(), camera=(), microphone=()',
+ 'Referrer-Policy':'no-referrer',
+ 'X-Content-Type-Options':'nosniff'
+};
+function response(value,status=200){return Response.json(value,{status,headers:{...securityHeaders,'Cache-Control':'no-store'}})}
 function fail(message,status=400){throw Object.assign(new Error(message),{status})}
+const jwksCache=new Map();
+function b64url(str){const pad=str.replace(/-/g,'+').replace(/_/g,'/');const bin=atob(pad+'='.repeat((4-pad.length%4)%4));return Uint8Array.from(bin,c=>c.charCodeAt(0))}
+async function loadJwks(teamDomain,env,forceRefresh=false){
+ if(env.ACCESS_JWKS)return env.ACCESS_JWKS.keys||[];
+ const now=Date.now(),cached=jwksCache.get(teamDomain);
+ if(!forceRefresh&&cached&&cached.expiresAt>now)return cached.keys;
+ const res=await fetch(teamDomain+'/cdn-cgi/access/certs');
+ if(!res.ok)fail('Owner access required.',403);
+ const data=await res.json();
+ const keys=Array.isArray(data.keys)?data.keys:[];
+ jwksCache.set(teamDomain,{keys,expiresAt:now+300000});
+ return keys;
+}
+async function verifyAccess(req,env){
+ const token=req.headers.get('cf-access-jwt-assertion');
+ if(!token||!env.ACCESS_TEAM_DOMAIN||!env.ACCESS_AUD||!env.OWNER_EMAIL)fail('Owner access required.',403);
+ const parts=token.split('.');
+ if(parts.length!==3)fail('Owner access required.',403);
+ let header,payload;
+ try{
+  const td=new TextDecoder();
+  header=JSON.parse(td.decode(b64url(parts[0])));
+  payload=JSON.parse(td.decode(b64url(parts[1])));
+ }catch{fail('Owner access required.',403)}
+ if(header.alg!=='RS256'||!header.kid)fail('Owner access required.',403);
+ const teamDomain=env.ACCESS_TEAM_DOMAIN.replace(/\/+$/,'');
+ const aud=Array.isArray(payload.aud)?payload.aud:[payload.aud];
+ const now=Math.floor(Date.now()/1000);
+ if(payload.iss!==teamDomain||!aud.includes(env.ACCESS_AUD)||typeof payload.exp!=='number'||payload.exp<=now||(typeof payload.nbf==='number'&&payload.nbf>now)||typeof payload.email!=='string'||payload.email.toLowerCase()!==env.OWNER_EMAIL.toLowerCase())fail('Owner access required.',403);
+ let keys=await loadJwks(teamDomain,env,false);
+ let jwk=keys.find(k=>k.kid===header.kid);
+ if(!jwk&&!env.ACCESS_JWKS){keys=await loadJwks(teamDomain,env,true);jwk=keys.find(k=>k.kid===header.kid)}
+ if(!jwk)fail('Owner access required.',403);
+ try{
+  const key=await crypto.subtle.importKey('jwk',jwk,{name:'RSASSA-PKCS1-v1_5',hash:'SHA-256'},false,['verify']);
+  const valid=await crypto.subtle.verify('RSASSA-PKCS1-v1_5',key,b64url(parts[2]),new TextEncoder().encode(parts[0]+'.'+parts[1]));
+  if(!valid)fail('Owner access required.',403);
+ }catch(e){if(e.status)throw e;fail('Owner access required.',403)}
+}
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const sizes=[6,7,8,9,10,11];
 function string(value,max){if(typeof value!=='string'||!value.trim()||value.length>max)fail('Please complete all fields.');return value.trim()}
@@ -39,10 +86,10 @@ export default {async fetch(req,env){try{
  const u=new URL(req.url),path=u.pathname,db=env.DB;
  if(!path.startsWith('/api/')){
   const asset=assets[path]||(['/', '/owner','/track'].includes(path)?assets['/index.html']:null);
-  if(!asset)return new Response('Not found',{status:404});
-  return new Response(asset[0]==='image/webp'?Uint8Array.from(atob(asset[1]),c=>c.charCodeAt(0)):asset[1],{headers:{'Content-Type':asset[0],'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'}});
+  if(!asset)return new Response('Not found',{status:404,headers:securityHeaders});
+  return new Response(asset[0]==='image/webp'?Uint8Array.from(atob(asset[1]),c=>c.charCodeAt(0)):asset[1],{headers:{...securityHeaders,'Content-Type':asset[0]}});
  }
- if(path.startsWith('/api/owner')&&(!req.headers.get('oai-authenticated-user-id')||(env.OWNER_EMAIL&&env.OWNER_EMAIL.toLowerCase()!==req.headers.get('oai-authenticated-user-email')?.toLowerCase())))fail('Owner access required.',403);
+ if(path.startsWith('/api/owner'))await verifyAccess(req,env);
  const write=req.method==='POST';
  if(write&&req.headers.get('origin')!==u.origin)fail('Invalid origin.',403);
  if(write&&!req.headers.get('content-type')?.startsWith('application/json'))fail('Expected JSON.',415);
