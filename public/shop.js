@@ -53,7 +53,12 @@ async function track(){
  const order=await api('track?id='+encodeURIComponent(id));$('#receipt').innerHTML='<div class="box"><p class="meta">Order status</p><h3>'+esc(order.status)+'</h3>'+order.items.map(i=>'<div>'+esc(i.name)+' · UK '+i.size+' × '+i.qty+' · '+money(i.price*i.qty)+'</div>').join('')+'<b>Cash on delivery · '+money(order.items.reduce((v,i)=>v+i.qty*i.price,0))+'</b><a href="/track#'+esc(id)+'">Private tracking link</a></div>';
 }
 async function owner(){
- const orders=await api('owner/orders');
+ let orders;
+ try{orders=await api('owner/orders')}catch{
+  main.innerHTML='<section class="wrap manage"><p class="meta">Store management</p><h2>Owner sign in.</h2><form class="box" id="login"><label>Passcode<input type="password" name="passcode" required autocomplete="current-password"></label><button>Unlock dashboard</button></form></section>';
+  $('#login').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;form.querySelector('button').disabled=true;try{await api('owner/login',{passcode:form.elements.passcode.value});await owner()}catch(err){message(err.message);form.querySelector('button').disabled=false}};
+  return;
+ }
  main.innerHTML='<section class="wrap manage"><p class="meta">Store management</p><h2>Owner dashboard.</h2><h3>Orders</h3><div id="orders"></div><h3>Products & inventory</h3><select id="edit"><option value="">Create a product</option>'+products.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name+' · '+p.color)+'</option>').join('')+'</select><div id="editor"></div></section>';
  $('#orders').innerHTML=orders.map(o=>'<div class="box"><strong>'+esc(o.name)+' · '+money(o.total)+'</strong><span>'+esc(o.contents)+'</span><span>'+esc(o.address)+'</span><b>'+esc(o.status)+'</b><div class="row">'+({Placed:['Packed','Cancelled'],Packed:['Shipped','Cancelled'],Shipped:['Delivered']}[o.status]||[]).map(s=>'<button data-id="'+o.id+'" data-status="'+s+'">Mark '+s.toLowerCase()+'</button>').join('')+'</div></div>').join('')||'<p>No orders yet.</p>';
  document.querySelectorAll('[data-status]').forEach(el=>el.onclick=async()=>{try{el.disabled=true;await api('owner/status',{id:el.dataset.id,status:el.dataset.status});await start()}catch(e){message(e.message)}});

@@ -20,7 +20,7 @@ async function signJwt(claims={}){
  const sig=await crypto.subtle.sign('RSASSA-PKCS1-v1_5',privateKey,new TextEncoder().encode(header+'.'+payload));
  return header+'.'+payload+'.'+b64(sig);
 }
-const workerEnv={DB:db,ACCESS_TEAM_DOMAIN:accessTeamDomain,ACCESS_AUD:accessAud,OWNER_EMAIL:ownerEmail,ACCESS_JWKS:{keys:[publicJwk]}};
+const workerEnv={DB:db,ACCESS_TEAM_DOMAIN:accessTeamDomain,ACCESS_AUD:accessAud,OWNER_EMAIL:ownerEmail,ACCESS_JWKS:{keys:[publicJwk]},OWNER_PASSCODE:'test-passcode-123'};
 async function call(path,data,owner=false,extraHeaders={}){
  const headers={origin:'https://shop.test','content-type':'application/json',...(owner?{'cf-access-jwt-assertion':typeof owner==='string'?owner:await signJwt()}:{}),...extraHeaders};
  const request=new Request('https://shop.test/api/'+path,{method:data?'POST':'GET',headers,body:data?JSON.stringify(data):undefined});
@@ -41,6 +41,13 @@ assert.equal((await call('owner/orders',undefined,await signJwt({aud:['wrong-aud
 assert.equal((await call('owner/orders',undefined,await signJwt({exp:Math.floor(Date.now()/1000)-10}))).status,403);
 const validJwt=await signJwt();
 assert.equal((await call('owner/orders',undefined,validJwt.slice(0,-4)+'AAAA')).status,403);
+assert.equal((await call('owner/login',{passcode:'wrong'})).status,403);
+const loginRes=await call('owner/login',{passcode:'test-passcode-123'});
+assert.equal(loginRes.status,200);
+const cookie=loginRes.headers.get('set-cookie').split(';')[0];
+assert.ok(loginRes.headers.get('set-cookie').includes('HttpOnly'));
+assert.equal((await call('owner/orders',undefined,false,{cookie})).status,200);
+assert.equal((await call('owner/orders',undefined,false,{cookie:cookie.slice(0,-4)+'AAAA'})).status,403);
 assert.equal((await call('checkout',order,false,{origin:'https://evil.test'})).status,403);
 const pageRes=await app.fetch(new Request('https://shop.test/'),workerEnv);
 for(const h of ['x-frame-options','content-security-policy','strict-transport-security','permissions-policy','referrer-policy','x-content-type-options']){

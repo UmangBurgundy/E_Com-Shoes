@@ -47,6 +47,36 @@ async function verifyAccess(req,env){
   if(!valid)fail('Owner access required.',403);
  }catch(e){if(e.status)throw e;fail('Owner access required.',403)}
 }
+function toB64Url(bytes){return btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
+async function hmacKey(secret){return crypto.subtle.importKey('raw',new TextEncoder().encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign','verify'])}
+async function checkPasscode(input,expected){
+ if(typeof input!=='string'||!expected)return false;
+ const k=await hmacKey(expected),te=new TextEncoder();
+ const [a,b]=await Promise.all([crypto.subtle.sign('HMAC',k,te.encode(input)),crypto.subtle.sign('HMAC',k,te.encode(expected))]);
+ const ua=new Uint8Array(a),ub=new Uint8Array(b);
+ let diff=0;for(let i=0;i<ua.length;i++)diff|=ua[i]^ub[i];
+ return diff===0;
+}
+async function signSession(secret){
+ const exp=String(Math.floor(Date.now()/1000)+43200);
+ const sig=await crypto.subtle.sign('HMAC',await hmacKey(secret),new TextEncoder().encode(exp));
+ return exp+'.'+toB64Url(sig);
+}
+async function verifySessionCookie(req,env){
+ if(!env.OWNER_PASSCODE)return false;
+ const cookie=req.headers.get('cookie')||'';
+ const match=cookie.match(/(?:^|;\s*)lp_owner=([^;]+)/);
+ if(!match)return false;
+ const [expStr,sigStr]=match[1].split('.');
+ const exp=Number(expStr);
+ if(!expStr||!sigStr||!Number.isInteger(exp)||exp<=Math.floor(Date.now()/1000))return false;
+ try{return await crypto.subtle.verify('HMAC',await hmacKey(env.OWNER_PASSCODE),b64url(sigStr),new TextEncoder().encode(expStr))}catch{return false}
+}
+async function verifyOwner(req,env){
+ if(req.headers.get('cf-access-jwt-assertion'))return verifyAccess(req,env);
+ if(await verifySessionCookie(req,env))return;
+ fail('Owner access required.',403);
+}
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const sizes=[6,7,8,9,10,11];
 function string(value,max){if(typeof value!=='string'||!value.trim()||value.length>max)fail('Please complete all fields.');return value.trim()}
@@ -89,11 +119,17 @@ export default {async fetch(req,env){try{
   if(!asset)return new Response('Not found',{status:404,headers:securityHeaders});
   return new Response(asset[0]==='image/webp'?Uint8Array.from(atob(asset[1]),c=>c.charCodeAt(0)):asset[1],{headers:{...securityHeaders,'Content-Type':asset[0]}});
  }
- if(path.startsWith('/api/owner'))await verifyAccess(req,env);
+ if(path.startsWith('/api/owner')&&path!=='/api/owner/login')await verifyOwner(req,env);
  const write=req.method==='POST';
  if(write&&req.headers.get('origin')!==u.origin)fail('Invalid origin.',403);
  if(write&&!req.headers.get('content-type')?.startsWith('application/json'))fail('Expected JSON.',415);
  const b=write?await req.json():{};
+ if(path==='/api/owner/login'&&write){
+  if(!await checkPasscode(b.passcode,env.OWNER_PASSCODE))fail('Invalid passcode.',403);
+  const token=await signSession(env.OWNER_PASSCODE);
+  const secure=u.protocol==='https:'?'; Secure':'';
+  return Response.json({ok:true},{status:200,headers:{...securityHeaders,'Cache-Control':'no-store','Set-Cookie':'lp_owner='+token+'; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200'+secure}});
+ }
  if(path==='/api/catalog'&&!write){
   await initialize(db);
   const [p,s]=await db.batch([db.prepare('SELECT * FROM products ORDER BY rowid'),db.prepare('SELECT * FROM stock ORDER BY size')]);
