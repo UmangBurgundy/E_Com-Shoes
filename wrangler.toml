@@ -1,0 +1,12 @@
+name = "last-pair"
+main = "dist/server/index.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+[build]
+command = "npm run build"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "last-pair-db"
+database_id = "e96201fd-86fb-4516-9d71-fca28922037e"
