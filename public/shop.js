@@ -7,7 +7,10 @@ const sizes=[6,7,8,9,10,11];
 const product=id=>products.find(p=>p.id===id);
 async function api(path,data){
  const res=await fetch('/api/'+path,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{});
- const json=await res.json();if(!res.ok)throw Error(json.error||'Please try again.');return json;
+ const text=await res.text();let json={};try{json=text?JSON.parse(text):{}}catch{}
+ if(!res.ok)throw Error(json.error||'Request failed (HTTP '+res.status+').');
+ if(!text)throw Error('Empty response from API (HTTP '+res.status+').');
+ return json;
 }
 function message(text){const el=panel.open?inside:main;let error=el.querySelector('.error');if(!error){error=document.createElement('p');error.className='error';error.setAttribute('role','alert');el.prepend(error)}error.textContent=text}
 function saveBag(){localStorage.lpBag=JSON.stringify(bag);$('#count').textContent=bag.reduce((a,b)=>a+b.qty,0)}
