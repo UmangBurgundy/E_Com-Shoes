@@ -2,9 +2,10 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money=n=>'₹'+Number(n).toLocaleString('en-IN');
 const main=$('#main'),panel=$('#panel'),inside=$('#inside');
-let products=[],bag=JSON.parse(localStorage.lpBag||'[]'),pending=JSON.parse(localStorage.lpPending||'null');
+let products=[],bag=JSON.parse(localStorage.lpBag||'[]'),pending=JSON.parse(localStorage.lpPending||'null'),noticeTimer;
 const sizes=[6,7,8,9,10,11];
 const product=id=>products.find(p=>p.id===id);
+function notify(text){clearTimeout(noticeTimer);$('#notice').textContent=text;noticeTimer=setTimeout(()=>$('#notice').textContent='',2500)}
 async function api(path,data){
  const res=await fetch('/api/'+path,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{});
  const text=await res.text();let json={};try{json=text?JSON.parse(text):{}}catch{}
@@ -31,7 +32,7 @@ function detail(p){
  inside.querySelectorAll('[data-size]').forEach(b=>b.onclick=()=>{selected=Number(b.dataset.size);select()});select();
  $('#add').onclick=()=>{const line=bag.find(r=>r.product===p.id&&r.size===selected);
  if((line?.qty||0)>=Math.min(10,p.stock.find(s=>s.size===selected).qty))return message('All available pairs in this size are already in your bag.');
- if(line)line.qty++;else bag.push({product:p.id,size:selected,qty:1});saveBag();showBag()};
+ if(line)line.qty++;else bag.push({product:p.id,size:selected,qty:1});saveBag();panel.close();notify('Added to cart')};
 }
 function showBag(){
  const total=bag.reduce((sum,r)=>sum+(product(r.product)?.price||0)*r.qty,0);
