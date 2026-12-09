@@ -58,7 +58,7 @@ async function checkPasscode(input,expected){
  return diff===0;
 }
 async function signSession(secret){
- const exp=String(Math.floor(Date.now()/1000)+43200);
+ const exp=String(Math.floor(Date.now()/1000)+3600);
  const sig=await crypto.subtle.sign('HMAC',await hmacKey(secret),new TextEncoder().encode(exp));
  return exp+'.'+toB64Url(sig);
 }
@@ -230,7 +230,11 @@ export default {async fetch(req,env){try{
   if(!await checkPasscode(b.passcode,env.OWNER_PASSCODE))fail('Invalid passcode.',403);
   const token=await signSession(env.OWNER_PASSCODE);
   const secure=u.protocol==='https:'?'; Secure':'';
-  return Response.json({ok:true},{status:200,headers:{...securityHeaders,'Cache-Control':'no-store','Set-Cookie':'lp_owner='+token+'; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200'+secure}});
+  return Response.json({ok:true},{status:200,headers:{...securityHeaders,'Cache-Control':'no-store','Set-Cookie':'lp_owner='+token+'; Path=/; HttpOnly; SameSite=Strict'+secure}});
+ }
+ if(path==='/api/owner/logout'&&write){
+  const secure=u.protocol==='https:'?'; Secure':'';
+  return Response.json({ok:true},{status:200,headers:{...securityHeaders,'Cache-Control':'no-store','Set-Cookie':'lp_owner=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'+secure}});
  }
  if(path==='/api/auth/me'&&!write){
   return response({user:await readUserSession(req,env)});
