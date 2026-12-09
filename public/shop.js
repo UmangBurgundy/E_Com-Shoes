@@ -2,7 +2,7 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money=n=>'₹'+Number(n).toLocaleString('en-IN');
 const main=$('#main'),panel=$('#panel'),inside=$('#inside');
-let products=[],bag=JSON.parse(localStorage.lpBag||'[]'),pending=JSON.parse(localStorage.lpPending||'null'),noticeTimer;
+let products=[],bag=JSON.parse(localStorage.lpBag||'[]'),pending=JSON.parse(localStorage.lpPending||'null'),noticeTimer,currentUser=null;
 const sizes=[6,7,8,9,10,11];
 const product=id=>products.find(p=>p.id===id);
 function notify(text){clearTimeout(noticeTimer);$('#notice').textContent=text;noticeTimer=setTimeout(()=>$('#notice').textContent='',2500)}
@@ -36,9 +36,13 @@ function detail(p){
 }
 function showBag(){
  const total=bag.reduce((sum,r)=>sum+(product(r.product)?.price||0)*r.qty,0);
- show('<h2>Your bag</h2>'+bag.map((r,i)=>'<div class="summary"><strong>'+esc(product(r.product)?.name)+'</strong><p>UK '+Number(r.size)+' · Qty '+Number(r.qty)+' · '+money(product(r.product)?.price*r.qty)+'</p><button class="light" data-remove="'+i+'">Remove</button></div>').join('')+(bag.length?'<div class="row"><b>Total</b><b>'+money(total)+'</b></div><p>Demo orders only. Use sample delivery details.</p><form id="checkout"><label>Recipient<input name="name" maxlength="70" required></label><label>Delivery address<textarea name="address" maxlength="250" required></textarea></label><button>Place demo order · Cash on delivery</button></form>':'<p>Your bag is empty.</p><a href="/#collection" id="browse">Browse sneakers</a>'));
+ const checkoutHtml=currentUser
+  ?'<p>Demo orders only. Use sample delivery details.</p><form id="checkout"><label>Recipient<input name="name" maxlength="70" required></label><label>Delivery address<textarea name="address" maxlength="250" required></textarea></label><button>Place demo order · Cash on delivery</button></form>'
+  :'<p class="error" role="alert">Please log in first to place an order.</p><a class="cta" href="/login">Log in to place order</a>';
+ show('<h2>Your bag</h2>'+bag.map((r,i)=>'<div class="summary"><strong>'+esc(product(r.product)?.name)+'</strong><p>UK '+Number(r.size)+' · Qty '+Number(r.qty)+' · '+money(product(r.product)?.price*r.qty)+'</p><button class="light" data-remove="'+i+'">Remove</button></div>').join('')+(bag.length?'<div class="row"><b>Total</b><b>'+money(total)+'</b></div>'+checkoutHtml:'<p>Your bag is empty.</p><a href="/#collection" id="browse">Browse sneakers</a>'));
  inside.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>{bag.splice(Number(b.dataset.remove),1);saveBag();showBag()});
  if(!bag.length){$('#browse').onclick=()=>panel.close();return}
+ if(!currentUser)return;
  const form=$('#checkout');if(pending){form.elements.name.value=pending.name;form.elements.address.value=pending.address}
  form.onsubmit=async e=>{e.preventDefault();const info=Object.fromEntries(new FormData(form)),payload=JSON.stringify({...info,items:bag});
  if(pending?.payload!==payload){pending={...info,payload,key:crypto.randomUUID()};localStorage.lpPending=JSON.stringify(pending)}
@@ -67,5 +71,22 @@ async function owner(){
  $('#product').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;const data=Object.fromEntries(new FormData(form));try{form.querySelector('button').disabled=true;await api('owner/product',{...data,id:p.id,price:Number(data.price),adjust:Object.fromEntries(sizes.map(s=>[s,Number(data['s'+s])]))});await start();$('#notice').textContent='Product saved';setTimeout(()=>$('#notice').textContent='',2500)}catch(err){message(err.message);form.querySelector('button').disabled=false}}}
  $('#edit').onchange=edit;edit();
 }
-async function start(){try{products=await api('catalog');saveBag();if(location.pathname==='/owner')await owner();else if(location.pathname==='/track')await track();else home()}catch(e){message(e.message)}}
+function renderNav(){
+ const link=$('#authLink');
+ if(!link)return;
+ if(currentUser){link.textContent=currentUser.username+' · Log out';link.href='#logout';link.onclick=async e=>{e.preventDefault();await api('auth/logout',{});currentUser=null;renderNav();notify('Signed out');if(location.pathname==='/login'||location.pathname==='/signup')location.href='/'}}
+ else{link.textContent='Log in';link.href='/login';link.onclick=null}
+}
+function authPage(isSignup){
+ if(currentUser){main.innerHTML='<section class="wrap manage"><p class="meta">Account</p><h2>Signed in as '+esc(currentUser.username)+'.</h2><button id="logoutBtn">Log out</button></section>';$('#logoutBtn').onclick=async()=>{await api('auth/logout',{});currentUser=null;renderNav();authPage(false)};return}
+ main.innerHTML='<section class="wrap manage"><p class="meta">Account</p><h2>'+(isSignup?'Create account.':'Sign in.')+'</h2><form class="box" id="authForm"><label>Username<input name="username" minlength="3" maxlength="30" pattern="[a-zA-Z0-9._-]+" required autocomplete="username"></label><label>Password<input type="password" name="password" minlength="8" maxlength="128" required autocomplete="'+(isSignup?'new-password':'current-password')+'"></label>'+(isSignup?'<label>Confirm password<input type="password" name="confirm" minlength="8" maxlength="128" required autocomplete="new-password"></label><small class="sub">Use 8–128 characters with at least one letter and one number.</small>':'')+'<button>'+(isSignup?'Create account':'Sign in')+'</button></form><p>'+(isSignup?'Already have an account? <a href="/login">Sign in</a>':'New here? <a href="/signup">Create an account</a>')+'</p></section>';
+ $('#authForm').onsubmit=async e=>{
+  e.preventDefault();const form=e.currentTarget,d=Object.fromEntries(new FormData(form));
+  if(isSignup&&d.password!==d.confirm)return message('Passwords do not match.');
+  form.querySelector('button').disabled=true;
+  try{const res=await api(isSignup?'auth/signup':'auth/login',{username:d.username,password:d.password});currentUser=res.user;renderNav();notify(isSignup?'Account created':'Signed in');location.href='/'}
+  catch(err){message(err.message);form.querySelector('button').disabled=false}
+ };
+}
+async function start(){try{const [cat,me]=await Promise.all([api('catalog'),api('auth/me').catch(()=>({user:null}))]);products=cat;currentUser=me.user;renderNav();saveBag();if(location.pathname==='/owner')await owner();else if(location.pathname==='/track')await track();else if(location.pathname==='/login')authPage(false);else if(location.pathname==='/signup')authPage(true);else home()}catch(e){message(e.message)}}
 start();

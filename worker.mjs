@@ -77,6 +77,65 @@ async function verifyOwner(req,env){
  if(await verifySessionCookie(req,env))return;
  fail('Owner access required.',403);
 }
+const usernameRe=/^[a-zA-Z0-9._-]{3,30}$/;
+let authTablesReady=false;
+async function ensureAuthTables(db){
+ if(authTablesReady)return;
+ await db.batch([
+  db.prepare('CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,username TEXT NOT NULL UNIQUE COLLATE NOCASE,password_hash TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)'),
+  db.prepare('CREATE TABLE IF NOT EXISTS login_attempts(key TEXT PRIMARY KEY,count INTEGER NOT NULL DEFAULT 0,reset_at INTEGER NOT NULL)')
+ ]);
+ authTablesReady=true;
+}
+function validateCredentials(username,password,isSignup=false){
+ if(typeof username!=='string'||!usernameRe.test(username.trim()))fail('Username must be 3–30 characters (letters, numbers, ., _, -).');
+ if(typeof password!=='string'||password.length<8||password.length>128)fail(isSignup?'Password must be 8–128 characters.':'Invalid username or password.',isSignup?400:401);
+ if(isSignup&&(!/[a-zA-Z]/.test(password)||!/[0-9]/.test(password)))fail('Password must include at least one letter and one number.');
+ return username.trim();
+}
+async function derivePbkdf2(password,salt){
+ const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveBits']);
+ const bits=await crypto.subtle.deriveBits({name:'PBKDF2',salt,iterations:100000,hash:'SHA-256'},key,256);
+ return new Uint8Array(bits);
+}
+async function hashPassword(password){
+ const salt=crypto.getRandomValues(new Uint8Array(16));
+ const hash=await derivePbkdf2(password,salt);
+ return 'pbkdf2$100000$'+toB64Url(salt)+'$'+toB64Url(hash);
+}
+async function verifyPassword(password,stored){
+ const parts=String(stored||'').split('$');
+ if(parts.length!==4||parts[0]!=='pbkdf2')return false;
+ const salt=b64url(parts[2]),expected=b64url(parts[3]);
+ const actual=await derivePbkdf2(password,salt);
+ if(actual.length!==expected.length)return false;
+ let diff=0;for(let i=0;i<actual.length;i++)diff|=actual[i]^expected[i];
+ return diff===0;
+}
+async function signUserSession(user,secret){
+ const exp=Math.floor(Date.now()/1000)+604800;
+ const payload=toB64Url(new TextEncoder().encode(JSON.stringify({id:user.id,username:user.username,exp})));
+ const sig=await crypto.subtle.sign('HMAC',await hmacKey(secret),new TextEncoder().encode(payload));
+ return payload+'.'+toB64Url(sig);
+}
+async function readUserSession(req,env){
+ if(!env.SESSION_SECRET)return null;
+ const cookie=req.headers.get('cookie')||'';
+ const match=cookie.match(/(?:^|;\s*)lp_user=([^;]+)/);
+ if(!match)return null;
+ const [payloadStr,sigStr]=match[1].split('.');
+ if(!payloadStr||!sigStr)return null;
+ try{
+  const ok=await crypto.subtle.verify('HMAC',await hmacKey(env.SESSION_SECRET),b64url(sigStr),new TextEncoder().encode(payloadStr));
+  if(!ok)return null;
+  const data=JSON.parse(new TextDecoder().decode(b64url(payloadStr)));
+  if(!data?.id||!data?.username||typeof data.exp!=='number'||data.exp<=Math.floor(Date.now()/1000))return null;
+  return {id:data.id,username:data.username};
+ }catch{return null}
+}
+function userCookieHeader(value,maxAge,isHttps){
+ return 'lp_user='+value+'; Path=/; HttpOnly; SameSite=Lax; Max-Age='+maxAge+(isHttps?'; Secure':'');
+}
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const sizes=[6,7,8,9,10,11];
 function string(value,max){if(typeof value!=='string'||!value.trim()||value.length>max)fail('Please complete all fields.');return value.trim()}
@@ -115,7 +174,7 @@ async function checkout(db,b){
 export default {async fetch(req,env){try{
  const u=new URL(req.url),path=u.pathname,db=env.DB;
  if(!path.startsWith('/api/')){
-  const asset=assets[path]||(['/', '/owner','/track'].includes(path)?assets['/index.html']:null);
+  const asset=assets[path]||(['/', '/owner','/track','/login','/signup'].includes(path)?assets['/index.html']:null);
   if(!asset)return new Response('Not found',{status:404,headers:securityHeaders});
   return new Response(asset[0]==='image/webp'?Uint8Array.from(atob(asset[1]),c=>c.charCodeAt(0)):asset[1],{headers:{...securityHeaders,'Content-Type':asset[0]}});
  }
@@ -130,12 +189,57 @@ export default {async fetch(req,env){try{
   const secure=u.protocol==='https:'?'; Secure':'';
   return Response.json({ok:true},{status:200,headers:{...securityHeaders,'Cache-Control':'no-store','Set-Cookie':'lp_owner='+token+'; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200'+secure}});
  }
+ if(path==='/api/auth/me'&&!write){
+  return response({user:await readUserSession(req,env)});
+ }
+ if(path==='/api/auth/logout'&&write){
+  return Response.json({ok:true},{status:200,headers:{...securityHeaders,'Cache-Control':'no-store','Set-Cookie':userCookieHeader('',0,u.protocol==='https:')}});
+ }
+ if(path==='/api/auth/signup'&&write){
+  if(!env.SESSION_SECRET)fail('Authentication is not configured.',500);
+  await ensureAuthTables(db);
+  const username=validateCredentials(b.username,b.password,true);
+  const passwordHash=await hashPassword(b.password);
+  const id=crypto.randomUUID();
+  try{
+   await db.prepare('INSERT INTO users(id,username,password_hash) VALUES(?,?,?)').bind(id,username,passwordHash).run();
+  }catch(e){
+   if(/unique|constraint/i.test(String(e)))fail('Username is already taken.',409);
+   throw e;
+  }
+  const token=await signUserSession({id,username},env.SESSION_SECRET);
+  return Response.json({user:{id,username}},{status:201,headers:{...securityHeaders,'Cache-Control':'no-store','Set-Cookie':userCookieHeader(token,604800,u.protocol==='https:')}});
+ }
+ if(path==='/api/auth/login'&&write){
+  if(!env.SESSION_SECRET)fail('Authentication is not configured.',500);
+  await ensureAuthTables(db);
+  const username=validateCredentials(b.username,b.password,false);
+  const ip=req.headers.get('cf-connecting-ip')||'local';
+  const rateKey='login:'+ip+':'+username.toLowerCase();
+  const now=Math.floor(Date.now()/1000);
+  const attempt=await db.prepare('SELECT count,reset_at FROM login_attempts WHERE key=?').bind(rateKey).first();
+  if(attempt&&attempt.reset_at>now&&attempt.count>=5)fail('Too many login attempts. Please try again in 15 minutes.',429);
+  const user=await db.prepare('SELECT id,username,password_hash FROM users WHERE username=?').bind(username).first();
+  const valid=user?await verifyPassword(b.password,user.password_hash):(await verifyPassword(b.password,'pbkdf2$100000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='),false);
+  if(!valid){
+   const nextCount=attempt&&attempt.reset_at>now?attempt.count+1:1;
+   const nextReset=attempt&&attempt.reset_at>now?attempt.reset_at:now+900;
+   await db.prepare('INSERT INTO login_attempts(key,count,reset_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET count=excluded.count,reset_at=excluded.reset_at').bind(rateKey,nextCount,nextReset).run();
+   fail('Invalid username or password.',401);
+  }
+  await db.prepare('DELETE FROM login_attempts WHERE key=?').bind(rateKey).run();
+  const token=await signUserSession({id:user.id,username:user.username},env.SESSION_SECRET);
+  return Response.json({user:{id:user.id,username:user.username}},{status:200,headers:{...securityHeaders,'Cache-Control':'no-store','Set-Cookie':userCookieHeader(token,604800,u.protocol==='https:')}});
+ }
  if(path==='/api/catalog'&&!write){
   await initialize(db);
   const [p,s]=await db.batch([db.prepare('SELECT * FROM products ORDER BY rowid'),db.prepare('SELECT * FROM stock ORDER BY size')]);
   return response(p.results.map(v=>({...v,stock:s.results.filter(r=>r.product===v.id)})));
  }
- if(path==='/api/checkout'&&write)return await checkout(db,b);
+ if(path==='/api/checkout'&&write){
+  if(!await readUserSession(req,env))fail('Please log in first to place an order.',401);
+  return await checkout(db,b);
+ }
  if(path==='/api/track'&&!write){const id=u.searchParams.get('id');if(!uuid.test(id))fail('Order not found.',404);
  const order=await db.prepare('SELECT status,created FROM orders WHERE id=?').bind(id).first();if(!order)fail('Order not found.',404);
  const {results}=await db.prepare('SELECT name,size,qty,price FROM lines WHERE order_id=?').bind(id).all();return response({...order,items:results})}

@@ -50,6 +50,7 @@ const origin = 'http://' + host;
 const accessTeamDomain = 'https://local.cloudflareaccess.com';
 const accessAud = 'local-owner-aud';
 const ownerEmail = 'local-owner@localhost';
+const localSessionSecret = crypto.randomUUID() + crypto.randomUUID();
 const { publicKey, privateKey } = await crypto.subtle.generateKey(
   { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
   true,
@@ -90,7 +91,8 @@ const server = createServer(async (incoming, outgoing) => {
       ACCESS_TEAM_DOMAIN: accessTeamDomain,
       ACCESS_AUD: accessAud,
       OWNER_EMAIL: ownerEmail,
-      ACCESS_JWKS: { keys: [publicJwk] }
+      ACCESS_JWKS: { keys: [publicJwk] },
+      SESSION_SECRET: localSessionSecret
     });
     outgoing.writeHead(result.status, Object.fromEntries(result.headers));
     outgoing.end(Buffer.from(await result.arrayBuffer()));
