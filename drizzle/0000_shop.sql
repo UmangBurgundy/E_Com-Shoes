@@ -2,7 +2,7 @@ CREATE TABLE products(id TEXT PRIMARY KEY,brand TEXT NOT NULL,name TEXT NOT NULL
 --> statement-breakpoint
 CREATE TABLE stock(product TEXT NOT NULL REFERENCES products(id),size INTEGER NOT NULL,qty INTEGER NOT NULL CHECK(qty>=0),PRIMARY KEY(product,size));
 --> statement-breakpoint
-CREATE TABLE orders(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, name TEXT NOT NULL,address TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Placed', created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE orders(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, name TEXT NOT NULL,address TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Placed', created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, user_id TEXT);
 --> statement-breakpoint
 CREATE TABLE lines(order_id TEXT NOT NULL REFERENCES orders(id),product TEXT NOT NULL,size INTEGER NOT NULL,qty INTEGER NOT NULL CHECK(qty>0),price INTEGER NOT NULL,name TEXT NOT NULL,PRIMARY KEY(order_id,product,size));
 --> statement-breakpoint

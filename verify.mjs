@@ -78,6 +78,17 @@ const pageRes=await app.fetch(new Request('https://shop.test/'),workerEnv);
 for(const h of ['x-frame-options','content-security-policy','strict-transport-security','permissions-policy','referrer-policy','x-content-type-options']){
  assert.ok(pageRes.headers.get(h),'Missing header on page: '+h);
 }
+const homeHtml=await pageRes.text();
+assert.ok(homeHtml.includes('Vector 01')&&!homeHtml.includes('Sneaker store demo'));
+const prodRes=await app.fetch(new Request('https://shop.test/product/lp1'),workerEnv);
+assert.equal(prodRes.status,200);
+assert.ok((await prodRes.text()).includes('Vector 01 — Last Pair'));
+assert.equal((await app.fetch(new Request('https://shop.test/robots.txt'),workerEnv)).status,200);
+assert.equal((await app.fetch(new Request('https://shop.test/sitemap.xml'),workerEnv)).status,200);
+assert.equal((await app.fetch(new Request('https://shop.test/does-not-exist'),workerEnv)).status,404);
+assert.equal((await call('orders')).status,401);
+const myOrders=await (await call('orders',undefined,false,{cookie:shopperCookie})).json();
+assert.equal(myOrders.length,1);
 assert.equal((await call('owner/status',{id:winner.key,status:'Cancelled'},true)).status,200);
 assert.equal((await call('owner/status',{id:winner.key,status:'Cancelled'},true)).status,409);
 assert.equal(sql.prepare("SELECT qty FROM stock WHERE product='lp1' AND size=11").get().qty,1);

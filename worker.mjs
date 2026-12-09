@@ -85,6 +85,7 @@ async function ensureAuthTables(db){
   db.prepare('CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,username TEXT NOT NULL UNIQUE COLLATE NOCASE,password_hash TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)'),
   db.prepare('CREATE TABLE IF NOT EXISTS login_attempts(key TEXT PRIMARY KEY,count INTEGER NOT NULL DEFAULT 0,reset_at INTEGER NOT NULL)')
  ]);
+ try{await db.prepare('ALTER TABLE orders ADD COLUMN user_id TEXT').run()}catch{}
  authTablesReady=true;
 }
 function validateCredentials(username,password,isSignup=false){
@@ -150,7 +151,7 @@ async function initialize(db){
  });
  await db.batch(queries);
 }
-async function checkout(db,b){
+async function checkout(db,b,userId=null){
  if(!uuid.test(b.key))fail('Invalid checkout reference.');
  const name=string(b.name,70),address=string(b.address,250);
  if(!Array.isArray(b.items)||!b.items.length||b.items.length>40)fail('Check your bag.');
@@ -164,19 +165,61 @@ async function checkout(db,b){
  const existing=async()=>db.prepare('SELECT fingerprint FROM orders WHERE id=?').bind(b.key).first();
  const retry=old=>old.fingerprint===fingerprint?response({id:b.key}):fail('Checkout reference already used.',409);
  const old=await existing();if(old)return retry(old);
- const writes=[db.prepare('INSERT INTO orders(id,fingerprint,name,address) VALUES(?,?,?,?)').bind(b.key,fingerprint,name,address)];
+ const writes=[db.prepare('INSERT INTO orders(id,fingerprint,name,address,user_id) VALUES(?,?,?,?,?)').bind(b.key,fingerprint,name,address,userId)];
  for(const {product,size,qty} of items){
   writes.push(db.prepare('INSERT INTO lines VALUES(?,?,?,?,(SELECT price FROM products WHERE id=?),(SELECT name FROM products WHERE id=?))').bind(b.key,product,size,qty,product,product));
  }
  try{await db.batch(writes)}catch(e){const prior=await existing();if(prior)return retry(prior);if(/stock unavailable|constraint/i.test(String(e)))fail('A requested pair is unavailable. Review your bag.',409);throw e}
  return response({id:b.key},201);
 }
+const htmlEsc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pageRoutes=new Set(['/','/owner','/track','/login','/signup','/orders','/about','/shipping','/returns','/privacy','/terms','/contact']);
+async function renderPage(path,db){
+ let html=assets['/index.html'][1];
+ if(path==='/'){
+  await initialize(db);
+  const {results}=await db.prepare('SELECT id,brand,name,color,price,image FROM products ORDER BY rowid').all();
+  const ssr='<section class="wrap"><div class="heading"><h2>The lineup.</h2><span class="meta">'+results.length+' styles</span></div><div class="grid">'+results.map(p=>'<a class="card" href="/product/'+htmlEsc(p.id)+'"><img loading="lazy" src="'+htmlEsc(p.image)+'" alt="'+htmlEsc(p.name+' in '+p.color)+'"><span class="meta">'+htmlEsc(p.brand)+'</span><span class="row"><strong>'+htmlEsc(p.name)+'</strong><span class="price">₹'+Number(p.price).toLocaleString('en-IN')+'</span></span><small>'+htmlEsc(p.color)+'</small></a>').join('')+'</div></section>';
+  html=html.replace('<main id="main"></main>','<main id="main">'+ssr+'</main>');
+ }else if(path.startsWith('/product/')){
+  await initialize(db);
+  const id=path.slice(9);
+  const p=await db.prepare('SELECT id,brand,name,color,price,image FROM products WHERE id=?').bind(id).first();
+  if(!p)return null;
+  const title=htmlEsc(p.name+' — Last Pair');
+  const desc=htmlEsc(p.brand+' '+p.name+' in '+p.color+' for ₹'+Number(p.price).toLocaleString('en-IN')+'. Limited UK 6–11 pairs.');
+  html=html.replace('<title>Last Pair — Independent Sneaker Store</title>','<title>'+title+'</title>')
+   .replace('content="Independent sneaker store in India. Limited pairs in UK 6–11 with fast dispatch and cash on delivery."','content="'+desc+'"')
+   .replace('content="Last Pair — Independent Sneaker Store"','content="'+title+'"')
+   .replace('content="/hero.webp"','content="'+htmlEsc(p.image)+'"')
+   .replace('<main id="main"></main>','<main id="main"><section class="wrap manage"><div class="product-page"><img src="'+htmlEsc(p.image)+'" alt="'+htmlEsc(p.name)+'"><div><p class="meta">'+htmlEsc(p.brand)+'</p><h2>'+htmlEsc(p.name)+'</h2><p class="price">₹'+Number(p.price).toLocaleString('en-IN')+'</p><p>'+htmlEsc(p.color)+'</p></div></div></section></main>');
+ }
+ return html;
+}
 export default {async fetch(req,env){try{
  const u=new URL(req.url),path=u.pathname,db=env.DB;
+ if(path==='/robots.txt'){
+  return new Response('User-agent: *\nAllow: /\nDisallow: /owner\nDisallow: /api/\nSitemap: '+u.origin+'/sitemap.xml\n',{headers:{...securityHeaders,'Content-Type':'text/plain; charset=utf-8','Cache-Control':'public, max-age=3600'}});
+ }
+ if(path==='/sitemap.xml'){
+  await initialize(db);
+  const {results}=await db.prepare('SELECT id FROM products ORDER BY rowid').all();
+  const urls=['/','/about','/shipping','/returns','/privacy','/terms','/contact',...results.map(r=>'/product/'+r.id)];
+  const xml='<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+urls.map(p=>'<url><loc>'+htmlEsc(u.origin+p)+'</loc></url>').join('')+'</urlset>';
+  return new Response(xml,{headers:{...securityHeaders,'Content-Type':'application/xml; charset=utf-8','Cache-Control':'public, max-age=3600'}});
+ }
  if(!path.startsWith('/api/')){
-  const asset=assets[path]||(['/', '/owner','/track','/login','/signup'].includes(path)?assets['/index.html']:null);
-  if(!asset)return new Response('Not found',{status:404,headers:securityHeaders});
-  return new Response(asset[0]==='image/webp'?Uint8Array.from(atob(asset[1]),c=>c.charCodeAt(0)):asset[1],{headers:{...securityHeaders,'Content-Type':asset[0]}});
+  const asset=assets[path];
+  if(asset){
+   const isHtml=asset[0].startsWith('text/html');
+   return new Response(asset[0]==='image/webp'?Uint8Array.from(atob(asset[1]),c=>c.charCodeAt(0)):asset[1],{headers:{...securityHeaders,'Content-Type':asset[0],'Cache-Control':isHtml?'no-store':'public, max-age=86400'}});
+  }
+  if(pageRoutes.has(path)||path.startsWith('/product/')){
+   const html=await renderPage(path,db);
+   if(html!==null)return new Response(html,{headers:{...securityHeaders,'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'}});
+  }
+  const notFoundHtml=assets['/index.html'][1].replace('<main id="main"></main>','<main id="main"><section class="wrap manage"><h2>Page not found.</h2><p>The page you requested does not exist.</p><a class="cta" href="/">Back to shop</a></section></main>');
+  return new Response(notFoundHtml,{status:404,headers:{...securityHeaders,'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'}});
  }
  if(path.startsWith('/api/owner')&&path!=='/api/owner/login')await verifyOwner(req,env);
  const write=req.method==='POST';
@@ -237,8 +280,27 @@ export default {async fetch(req,env){try{
   return response(p.results.map(v=>({...v,stock:s.results.filter(r=>r.product===v.id)})));
  }
  if(path==='/api/checkout'&&write){
-  if(!await readUserSession(req,env))fail('Please log in first to place an order.',401);
-  return await checkout(db,b);
+  const user=await readUserSession(req,env);
+  if(!user)fail('Please log in first to place an order.',401);
+  await ensureAuthTables(db);
+  const ip=req.headers.get('cf-connecting-ip')||'local';
+  const rateKey='checkout:'+ip;
+  const now=Math.floor(Date.now()/1000);
+  const attempt=await db.prepare('SELECT count,reset_at FROM login_attempts WHERE key=?').bind(rateKey).first();
+  if(attempt&&attempt.reset_at>now&&attempt.count>=10)fail('Too many orders placed. Please try again in a few minutes.',429);
+  const res=await checkout(db,b,user.id);
+  if(res.status===201){
+   const nextCount=attempt&&attempt.reset_at>now?attempt.count+1:1;
+   const nextReset=attempt&&attempt.reset_at>now?attempt.reset_at:now+300;
+   await db.prepare('INSERT INTO login_attempts(key,count,reset_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET count=excluded.count,reset_at=excluded.reset_at').bind(rateKey,nextCount,nextReset).run();
+  }
+  return res;
+ }
+ if(path==='/api/orders'&&!write){
+  const user=await readUserSession(req,env);
+  if(!user)fail('Please log in to view your orders.',401);
+  await ensureAuthTables(db);
+  return response((await db.prepare("SELECT o.id,o.address,o.status,o.created,SUM(l.qty*l.price) AS total,GROUP_CONCAT(l.name||' UK '||l.size||' × '||l.qty, ', ') AS contents FROM orders o JOIN lines l ON l.order_id=o.id WHERE o.user_id=? GROUP BY o.id ORDER BY o.rowid DESC").bind(user.id).all()).results);
  }
  if(path==='/api/track'&&!write){const id=u.searchParams.get('id');if(!uuid.test(id))fail('Order not found.',404);
  const order=await db.prepare('SELECT status,created FROM orders WHERE id=?').bind(id).first();if(!order)fail('Order not found.',404);
